@@ -145,6 +145,10 @@ fun MainViewModel.setShazamMode(mode: ShazamMode) {
 }
 
 fun MainViewModel.launchGoogleSoundSearch(context: Context): Boolean {
+    if (_isListeningShazam.value) {
+        com.cubicreates.unboundmusic.audio.AmbientAudioRecorder.stopRecording()
+        _isListeningShazam.value = false
+    }
     val intents = listOf(
         Intent(Intent.ACTION_VIEW, Uri.parse("googleapp://soundsearch")),
         Intent("com.google.android.googlequicksearchbox.action.RECOGNIZE_MUSIC").apply {
@@ -174,11 +178,19 @@ fun MainViewModel.launchGoogleSoundSearch(context: Context): Boolean {
 }
 
 fun MainViewModel.startVoiceSearch(section: HomeSection = _selectedSearchSection.value) {
+    if (_isListeningShazam.value) {
+        com.cubicreates.unboundmusic.audio.AmbientAudioRecorder.stopRecording()
+        _isListeningShazam.value = false
+    }
     pendingVoiceSearchSection = section
     voiceSearchRequestEvent.tryEmit(Unit)
 }
 
 fun MainViewModel.startHumSearch(surface: MainViewModel.RecognitionSurface = MainViewModel.RecognitionSurface.SEARCH) {
+    if (_isListeningShazam.value) {
+        com.cubicreates.unboundmusic.audio.AmbientAudioRecorder.stopRecording()
+        _isListeningShazam.value = false
+    }
     pendingRecognitionSurface = surface
     if (surface == MainViewModel.RecognitionSurface.HOME) {
         _homeVibeState.value = VibeSearchUiState.Idle
@@ -295,25 +307,35 @@ internal fun MainViewModel.executeAmbientShazamCapture(
             }
             val matched = com.cubicreates.unboundmusic.audio.AmbientAudioRecorder.streamPcm(
                 maxDurationMs = 12000,
-                checkpointIntervalsMs = listOf(3500, 6000, 9000, 12000)
+                checkpointIntervalsMs = listOf(3200, 5500, 8500, 12000)
             ) { cumulativePcm, isFinal ->
                 _recognizedMessage.value = "Analyzing acoustic fingerprint..."
                 val (code, resp) = client.identifyPcmAudio(cumulativePcm)
+                var backendReason = ""
+                var backendMessage = ""
                 if (code in 200..299 && resp.isNotBlank()) {
                     val success = parseAndSetShazamResult(resp, surface)
                     if (success) {
                         return@streamPcm true // EARLY EXIT! Match achieved!
                     }
+                    try {
+                        val errJson = JSONObject(resp)
+                        backendReason = errJson.optString("reason", "")
+                        backendMessage = errJson.optString("message", "")
+                    } catch (_: Exception) {}
                 }
                 if (isFinal) {
-                    val reasonMsg = if (_shazamMode.value == ShazamMode.HUMMING) {
-                        "Could not match hummed melody. Tap 'Sing Lyrics' to match by lyrics."
-                    } else {
-                        "No acoustic match found. Try again closer to the speaker."
+                    val reasonMsg = when {
+                        backendReason == "mic_muted" ->
+                            "Microphone returned silent audio. Check mic permissions or ensure another app isn't blocking the mic."
+                        _shazamMode.value == ShazamMode.HUMMING ->
+                            "Could not match hummed melody. Tap 'Sing Lyrics' to match by lyrics."
+                        backendMessage.isNotBlank() && backendReason == "no_match" ->
+                            "No matching studio recording found on Shazam. For spoken or sung lyrics, tap the Mic button."
+                        backendMessage.isNotBlank() -> backendMessage
+                        else -> "No matching studio recording found on Shazam. For spoken or sung lyrics, tap the Mic button."
                     }
                     _recognizedMessage.value = reasonMsg
-                    withContext(Dispatchers.Main) {
-                    }
                 } else {
                     _recognizedMessage.value = if (_shazamMode.value == ShazamMode.HUMMING) {
                         "Listening to melody... (${_recordingDurationSeconds.value}s)"

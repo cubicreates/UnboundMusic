@@ -63,6 +63,45 @@ type SignaturePayload struct {
 	BinaryData    []byte         `json:"-"`
 }
 
+// ShazamIO SampleRate enum IDs (shazamio/enums.py)
+func sampleRateToID(hz int) uint32 {
+	switch hz {
+	case 8000:
+		return 1
+	case 11025:
+		return 2
+	case 16000:
+		return 3
+	case 32000:
+		return 4
+	case 44100:
+		return 5
+	case 48000:
+		return 6
+	default:
+		return 3
+	}
+}
+
+func sampleRateIDToHz(id uint32) int {
+	switch id {
+	case 1:
+		return 8000
+	case 2:
+		return 11025
+	case 3:
+		return 16000
+	case 4:
+		return 32000
+	case 5:
+		return 44100
+	case 6:
+		return 48000
+	default:
+		return 16000
+	}
+}
+
 // EncodeToBinary packs frequency peaks into Shazam's exact reverse-engineered 48-byte header SigX format.
 func (s *DecodedSignature) EncodeToBinary() ([]byte, error) {
 	if s.SampleRateHz <= 0 {
@@ -137,8 +176,8 @@ func (s *DecodedSignature) EncodeToBinary() ([]byte, error) {
 	_ = binary.Write(&fullBuf, binary.LittleEndian, MagicHeader2)
 	// 16..27: void1 (12 bytes zeros)
 	fullBuf.Write(make([]byte, 12))
-	// 28..31: shifted_sample_rate_id (3 << 27 = 0x18000000 for 16kHz)
-	_ = binary.Write(&fullBuf, binary.LittleEndian, uint32(3<<27))
+	// 28..31: shifted_sample_rate_id (e.g. 3 << 27 = 0x18000000 for 16kHz)
+	_ = binary.Write(&fullBuf, binary.LittleEndian, sampleRateToID(s.SampleRateHz)<<27)
 	// 32..39: void2 (8 bytes zeros)
 	fullBuf.Write(make([]byte, 8))
 	// 40..43: number_samples + sample_rate * 0.24
@@ -200,10 +239,7 @@ func DecodeFromBinary(data []byte) (*DecodedSignature, error) {
 
 	shiftedSR := binary.LittleEndian.Uint32(data[28:32])
 	srID := shiftedSR >> 27
-	sampleRateHz := 16000
-	if srID == 3 {
-		sampleRateHz = 16000
-	}
+	sampleRateHz := sampleRateIDToHz(srID)
 
 	numSamplesWithOffset := binary.LittleEndian.Uint32(data[40:44])
 	numSamples := int(numSamplesWithOffset) - int(float64(sampleRateHz)*0.24)

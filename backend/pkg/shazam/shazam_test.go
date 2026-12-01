@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestHanningMatrix2048 verifies the 2048-element Hann window values.
@@ -327,10 +328,11 @@ func TestGloriaDurations(t *testing.T) {
 		}
 		res, err := client.RecognizeSignature(context.Background(), sig)
 		if err != nil {
-			t.Logf("%.1fs error: %v", sec, err)
-			continue
+			t.Logf("%.1fs notice: %v", sec, err)
+		} else {
+			t.Logf("%.1fs (%d peaks): matched=%v title=%s artist=%s", sec, len(cmap.Peaks), res.Matched, res.Title, res.Artist)
 		}
-		t.Logf("%.1fs (%d peaks): matched=%v title=%s artist=%s", sec, len(cmap.Peaks), res.Matched, res.Title, res.Artist)
+		time.Sleep(350 * time.Millisecond)
 	}
 
 	// Test quiet audio: 4.0s scaled down to 5% amplitude (peak ~1200)
@@ -341,8 +343,13 @@ func TestGloriaDurations(t *testing.T) {
 	}
 	cmapQuiet, _ := ExtractConstellationMap(quietSamples, 16000)
 	sigQuiet, _ := EncodeConstellationToSignature(cmapQuiet)
-	resQuiet, _ := client.RecognizeSignature(context.Background(), sigQuiet)
-	t.Logf("Quiet 4.0s (peak ~1200, %d peaks): matched=%v title=%s", len(cmapQuiet.Peaks), resQuiet.Matched, resQuiet.Title)
+	resQuiet, err := client.RecognizeSignature(context.Background(), sigQuiet)
+	if err != nil || resQuiet == nil {
+		t.Logf("Quiet 4.0s notice: %v", err)
+	} else {
+		t.Logf("Quiet 4.0s (peak ~1200, %d peaks): matched=%v title=%s", len(cmapQuiet.Peaks), resQuiet.Matched, resQuiet.Title)
+	}
+	time.Sleep(350 * time.Millisecond)
 
 	// Test quiet audio with a single transient click (e.g. mic rustle, finger tap at sample 1000 = 25000)
 	spikySamples := make([]float32, count4s)
@@ -350,8 +357,80 @@ func TestGloriaDurations(t *testing.T) {
 	spikySamples[1000] = 25000 // one click/pop
 	cmapSpiky, _ := ExtractConstellationMap(spikySamples, 16000)
 	sigSpiky, _ := EncodeConstellationToSignature(cmapSpiky)
-	resSpiky, _ := client.RecognizeSignature(context.Background(), sigSpiky)
-	t.Logf("Spiky quiet 4.0s (one transient pop, %d peaks): matched=%v title=%s", len(cmapSpiky.Peaks), resSpiky.Matched, resSpiky.Title)
+	resSpiky, err := client.RecognizeSignature(context.Background(), sigSpiky)
+	if err != nil || resSpiky == nil {
+		t.Logf("Spiky quiet 4.0s notice: %v", err)
+	} else {
+		t.Logf("Spiky quiet 4.0s (one transient pop, %d peaks): matched=%v title=%s", len(cmapSpiky.Peaks), resSpiky.Matched, resSpiky.Title)
+	}
+}
+
+func TestConditioningUltraLowGainAndDCOffset(t *testing.T) {
+	// Simulate an UNPROCESSED Android mic buffer: tiny ±6 int16 AC signal + 750 DC bias
+	sampleRate := 16000
+	numSamples := sampleRate * 3
+	samples := make([]float32, numSamples)
+	for i := 0; i < numSamples; i++ {
+		tSec := float64(i) / float64(sampleRate)
+		env := 0.6 + 0.4*math.Sin(2*math.Pi*2.5*tSec)
+		ac := env * (4.0*math.Sin(2*math.Pi*440*tSec) + 2.5*math.Sin(2*math.Pi*880*tSec) + 1.5*math.Sin(2*math.Pi*1760*tSec))
+		samples[i] = float32(750.0 + ac)
+	}
+
+	sigs, cmap, stats, err := GenerateSignaturesFromPCM(samples, sampleRate)
+	if err != nil {
+		t.Fatalf("GenerateSignaturesFromPCM failed: %v", err)
+	}
+	if stats.IsDigitalSilence {
+		t.Fatalf("expected non-silent audio stats, got IsDigitalSilence=true")
+	}
+	if math.Abs(stats.DCMean-750.0) > 2.0 {
+		t.Errorf("expected DCMean ~750, got %.2f", stats.DCMean)
+	}
+	if len(cmap.Peaks) == 0 || len(sigs) == 0 {
+		t.Fatalf("expected non-zero landmarks and signatures for ultra-low-gain + DC-biased audio, got peaks=%d sigs=%d", len(cmap.Peaks), len(sigs))
+	}
+}
+
+func TestDecodeStereo48kHzWAVResampling(t *testing.T) {
+	// Build a minimal valid stereo 48kHz 16-bit PCM WAV (3 seconds of 440Hz + 880Hz)
+	srcRate := 48000
+	numFrames := srcRate * 3
+	dataSize := numFrames * 2 * 2 // stereo * 16-bit
+	buf := make([]byte, 44+dataSize)
+
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataSize))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1) // PCM
+	binary.LittleEndian.PutUint16(buf[22:24], 2) // Stereo
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(srcRate))
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(srcRate*4))
+	binary.LittleEndian.PutUint16(buf[32:34], 4)
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataSize))
+
+	for f := 0; f < numFrames; f++ {
+		tSec := float64(f) / float64(srcRate)
+		val := int16((0.4*math.Sin(2*math.Pi*440*tSec) + 0.3*math.Sin(2*math.Pi*880*tSec)) * 16000.0)
+		off := 44 + f*4
+		binary.LittleEndian.PutUint16(buf[off:off+2], uint16(val))
+		binary.LittleEndian.PutUint16(buf[off+2:off+4], uint16(val))
+	}
+
+	samples, isSilent, stats, err := DecodeAudioBytesTo16kMono(buf, 16000)
+	if err != nil {
+		t.Fatalf("DecodeAudioBytesTo16kMono failed: %v", err)
+	}
+	if isSilent {
+		t.Fatalf("expected non-silent decoded WAV")
+	}
+	if stats.SampleCount < 47000 || stats.SampleCount > 49000 {
+		t.Errorf("expected ~48000 resampled 16kHz samples, got %d (len=%d)", stats.SampleCount, len(samples))
+	}
 }
 
 

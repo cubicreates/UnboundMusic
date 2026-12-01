@@ -88,6 +88,10 @@ class ShazamViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun launchGoogleSoundSearch(context: android.content.Context): Boolean {
+        if (_isListeningShazam.value) {
+            AmbientAudioRecorder.stopRecording()
+            _isListeningShazam.value = false
+        }
         val intents = listOf(
             android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("googleapp://soundsearch")),
             android.content.Intent("com.google.android.googlequicksearchbox.action.RECOGNIZE_MUSIC").apply {
@@ -161,25 +165,33 @@ class ShazamViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val matched = AmbientAudioRecorder.streamPcm(
                     maxDurationMs = 12000,
-                    checkpointIntervalsMs = listOf(3500, 6000, 9000, 12000)
+                    checkpointIntervalsMs = listOf(3200, 5500, 8500, 12000)
                 ) { cumulativePcm, isFinal ->
                     _recognizedMessage.value = "Analyzing acoustic fingerprint..."
                     val (code, resp) = client.identifyPcmAudio(cumulativePcm)
+                    var backendReason = ""
+                    var backendMessage = ""
                     if (code in 200..299 && resp.isNotBlank()) {
                         val success = parseAndSetShazamResult(resp, onTrackRecognized)
                         if (success) {
                             return@streamPcm true // EARLY EXIT! Match achieved!
                         }
+                        try {
+                            val errJson = JSONObject(resp)
+                            backendReason = errJson.optString("reason", "")
+                            backendMessage = errJson.optString("message", "")
+                        } catch (_: Exception) {}
                     }
                     if (isFinal) {
-                        val reasonMsg = if (_shazamMode.value == ShazamMode.HUMMING) {
-                            "Could not match hummed melody. Tap Google Sound Search below to identify melody by pitch, or tap 'Sing Lyrics'."
-                        } else {
-                            "No acoustic match found. Try again closer to the speaker."
+                        val reasonMsg = when {
+                            backendReason == "mic_muted" ->
+                                "Microphone returned silent audio. Check mic permissions or ensure another app isn't blocking the mic."
+                            _shazamMode.value == ShazamMode.HUMMING ->
+                                "Could not match hummed melody. Tap Google Sound Search below to identify melody by pitch, or tap 'Sing Lyrics'."
+                            backendMessage.isNotBlank() -> backendMessage
+                            else -> "No matching studio recording found on Shazam. For spoken or sung lyrics, tap the Mic button."
                         }
                         _recognizedMessage.value = reasonMsg
-                        withContext(Dispatchers.Main) {
-                        }
                     } else {
                         _recognizedMessage.value = "Listening to music... (${_recordingDurationSeconds.value}s)"
                     }

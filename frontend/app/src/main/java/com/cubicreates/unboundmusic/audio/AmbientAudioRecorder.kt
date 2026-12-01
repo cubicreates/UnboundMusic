@@ -2,7 +2,8 @@
  * Package: com.cubicreates.unboundmusic.audio
  * File: AmbientAudioRecorder.kt
  * Purpose: Captures raw 16kHz 16-bit Mono PCM ambient microphone audio for Shazam acoustic recognition,
- *          emitting real-time normalized audio amplitude for interactive waveform visualizers.
+ *          verifying live non-zero microphone signal across calibrated audio sources and emitting
+ *          real-time DC-removed normalized audio amplitude for interactive waveform visualizers.
  * Subsystem: Audio DSP & Ambient Recognition
  * Concurrency: Thread-safe asynchronous capture on Dispatchers.IO.
  */
@@ -13,6 +14,7 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -24,6 +26,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 object AmbientAudioRecorder {
 
@@ -31,11 +35,18 @@ object AmbientAudioRecorder {
     const val SAMPLE_RATE = 16000
     private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
     private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+    private const val PROBE_BYTES = 6400 // 200ms @ 16kHz 16-bit mono
 
     private val _audioAmplitude = MutableStateFlow(0f)
     val audioAmplitude: StateFlow<Float> = _audioAmplitude.asStateFlow()
 
     private val isCancelledOrStopped = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private data class VerifiedRecorder(
+        val record: AudioRecord,
+        val source: Int,
+        val initialPcm: ByteArray
+    )
 
     /**
      * Signals active recording to stop immediately and finalize captured PCM bytes.
@@ -45,10 +56,139 @@ object AmbientAudioRecorder {
     }
 
     /**
+     * Opens an [AudioRecord] using calibrated microphone sources (`MIC` -> `CAMCORDER` -> `VOICE_RECOGNITION`
+     * -> `DEFAULT`, with `UNPROCESSED` only as last resort) and probes ~200ms of live samples to ensure
+     * the OEM audio HAL is actually delivering non-zero AC samples.
+     */
+    @SuppressLint("MissingPermission")
+    private fun openVerifiedAudioRecord(bufferSize: Int): VerifiedRecorder? {
+        val sources = buildList {
+            add(MediaRecorder.AudioSource.MIC)
+            add(MediaRecorder.AudioSource.CAMCORDER)
+            add(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+            add(MediaRecorder.AudioSource.DEFAULT)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                add(MediaRecorder.AudioSource.UNPROCESSED)
+            }
+        }
+
+        var fallbackRecord: AudioRecord? = null
+        var fallbackSource = MediaRecorder.AudioSource.MIC
+        var fallbackBytes = ByteArray(0)
+
+        for (source in sources) {
+            var candidate: AudioRecord? = null
+            try {
+                val record = AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    CHANNEL_CONFIG,
+                    AUDIO_FORMAT,
+                    bufferSize
+                )
+                if (record.state != AudioRecord.STATE_INITIALIZED) {
+                    record.release()
+                    continue
+                }
+                candidate = record
+                record.startRecording()
+
+                val probeBuf = ByteArray(PROBE_BYTES)
+                var probeRead = 0
+                var attempts = 0
+                while (probeRead < PROBE_BYTES && attempts < 8 && !isCancelledOrStopped.get()) {
+                    val n = record.read(probeBuf, probeRead, PROBE_BYTES - probeRead)
+                    if (n > 0) {
+                        probeRead += n
+                    } else if (n < 0) {
+                        Log.w(TAG, "AudioSource $source probe read error: $n")
+                        break
+                    }
+                    attempts++
+                }
+
+                if (probeRead <= 0) {
+                    releaseQuietly(record)
+                    continue
+                }
+
+                val trimmedProbe = probeBuf.copyOf(probeRead)
+                val (acPeak, _) = measureAcStats(trimmedProbe, probeRead)
+                Log.i(TAG, "Probed AudioSource $source: bytes=$probeRead, acPeak=$acPeak")
+
+                if (acPeak > 0) {
+                    if (fallbackRecord != null) {
+                        releaseQuietly(fallbackRecord)
+                    }
+                    return VerifiedRecorder(record, source, trimmedProbe)
+                }
+
+                if (fallbackRecord == null) {
+                    fallbackRecord = record
+                    fallbackSource = source
+                    fallbackBytes = trimmedProbe
+                } else {
+                    releaseQuietly(record)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioSource $source init/probe failed: ${e.message}")
+                if (candidate != null && candidate != fallbackRecord) {
+                    releaseQuietly(candidate)
+                }
+            }
+        }
+
+        return fallbackRecord?.let { VerifiedRecorder(it, fallbackSource, fallbackBytes) }
+    }
+
+    private fun releaseQuietly(record: AudioRecord?) {
+        try {
+            if (record?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                record.stop()
+            }
+            record?.release()
+        } catch (re: Exception) {
+            Log.w(TAG, "Error releasing AudioRecord: ${re.message}")
+        }
+    }
+
+    /**
+     * Computes DC-removed AC peak and AC RMS from little-endian 16-bit PCM bytes.
+     */
+    private fun measureAcStats(buffer: ByteArray, length: Int): Pair<Int, Double> {
+        val sampleCount = length / 2
+        if (sampleCount <= 0) return 0 to 0.0
+
+        var sum = 0L
+        for (i in 0 until sampleCount * 2 step 2) {
+            val sample = ((buffer[i + 1].toInt() shl 8) or (buffer[i].toInt() and 0xFF)).toShort()
+            sum += sample.toInt()
+        }
+        val mean = sum.toDouble() / sampleCount
+
+        var acPeak = 0
+        var sumSquares = 0.0
+        for (i in 0 until sampleCount * 2 step 2) {
+            val sample = ((buffer[i + 1].toInt() shl 8) or (buffer[i].toInt() and 0xFF)).toShort()
+            val ac = sample.toDouble() - mean
+            val a = abs(ac).toInt()
+            if (a > acPeak) acPeak = a
+            sumSquares += ac * ac
+        }
+        val acRms = sqrt(sumSquares / sampleCount)
+        return acPeak to acRms
+    }
+
+    private fun updateWaveformAmplitude(buffer: ByteArray, length: Int): Int {
+        val (acPeak, acRms) = measureAcStats(buffer, length)
+        val normalizedAmp = sqrt((acRms / 3500.0).coerceIn(0.0, 1.0)).toFloat()
+        _audioAmplitude.value = normalizedAmp
+        return acPeak
+    }
+
+    /**
      * Records up to [durationMs] of ambient audio from the device microphone at 16,000 Hz 16-bit Mono.
      * Can be stopped at any time via [stopRecording] to send captured audio immediately.
-     * Computes real-time RMS audio levels to drive live animated waveform visualizers.
-     * Returns raw PCM byte array ready for Shazam DSP constellation extraction.
      */
     @SuppressLint("MissingPermission")
     suspend fun recordPcm(durationMs: Int = 5000): ByteArray? = withContext(Dispatchers.IO) {
@@ -59,60 +199,31 @@ object AmbientAudioRecorder {
             return@withContext null
         }
 
-        val bufferSize = maxOf(minBufferSize, 4096)
-        var audioRecord: AudioRecord? = null
-        var selectedSource = MediaRecorder.AudioSource.MIC
+        val bufferSize = maxOf(minBufferSize * 2, 8192)
+        var verified: VerifiedRecorder? = null
 
         try {
-            // Prioritize UNPROCESSED (raw music ADC without AEC/NS) and VOICE_RECOGNITION over MIC.
-            // AudioSource.MIC enables hardware echo cancellation and noise suppression which attenuates music.
-            val sources = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                intArrayOf(
-                    MediaRecorder.AudioSource.UNPROCESSED,
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    MediaRecorder.AudioSource.MIC
-                )
-            } else {
-                intArrayOf(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    MediaRecorder.AudioSource.MIC
-                )
-            }
-            for (source in sources) {
-                try {
-                    val record = AudioRecord(
-                        source,
-                        SAMPLE_RATE,
-                        CHANNEL_CONFIG,
-                        AUDIO_FORMAT,
-                        bufferSize
-                    )
-                    if (record.state == AudioRecord.STATE_INITIALIZED) {
-                        audioRecord = record
-                        selectedSource = source
-                        Log.i(TAG, "AudioRecord initialized successfully with source $source")
-                        break
-                    } else {
-                        record.release()
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "AudioSource $source initialization failed: ${e.message}")
-                }
-            }
-
-            if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+            verified = openVerifiedAudioRecord(bufferSize)
+            if (verified == null) {
                 Log.e(TAG, "AudioRecord failed to initialize across all available sources")
                 return@withContext null
             }
 
-            audioRecord.startRecording()
-            Log.i(TAG, "Started ambient microphone capture ($durationMs ms target, source=$selectedSource, 16kHz PCM)...")
-
+            val audioRecord = verified.record
             val outputStream = ByteArrayOutputStream()
-            val buffer = ByteArray(bufferSize)
             val targetBytes = (SAMPLE_RATE * 2L * durationMs / 1000).toInt()
             var totalRead = 0
             var overallPeak = 0
+
+            if (verified.initialPcm.isNotEmpty()) {
+                outputStream.write(verified.initialPcm)
+                totalRead += verified.initialPcm.size
+                val probePeak = updateWaveformAmplitude(verified.initialPcm, verified.initialPcm.size)
+                if (probePeak > overallPeak) overallPeak = probePeak
+            }
+
+            Log.i(TAG, "Started ambient capture ($durationMs ms target, source=${verified.source}, 16kHz PCM)")
+            val buffer = ByteArray(bufferSize)
 
             while (coroutineContext.isActive && totalRead < targetBytes && !isCancelledOrStopped.get()) {
                 val toRead = minOf(buffer.size, targetBytes - totalRead)
@@ -120,36 +231,17 @@ object AmbientAudioRecorder {
                 if (read > 0) {
                     outputStream.write(buffer, 0, read)
                     totalRead += read
-
-                    // Calculate real-time RMS and peak amplitude for live waveform visualizer
-                    var chunkMax = 0
-                    var sumSquares = 0.0
-                    val samplesInChunk = read / 2
-                    for (i in 0 until read - 1 step 2) {
-                        val sample = ((buffer[i + 1].toInt() shl 8) or (buffer[i].toInt() and 0xFF)).toShort()
-                        val abs = Math.abs(sample.toInt())
-                        if (abs > chunkMax) chunkMax = abs
-                        sumSquares += (sample.toDouble() * sample.toDouble())
-                    }
-                    if (chunkMax > overallPeak) {
-                        overallPeak = chunkMax
-                    }
-                    val rms = if (samplesInChunk > 0) Math.sqrt(sumSquares / samplesInChunk) else 0.0
-                    // Map RMS (0..6000) to 0.0f..1.0f with logarithmic sensitivity
-                    val normalizedAmp = (rms / 6000.0).toFloat().coerceIn(0f, 1f)
-                    _audioAmplitude.value = normalizedAmp
+                    val chunkPeak = updateWaveformAmplitude(buffer, read)
+                    if (chunkPeak > overallPeak) overallPeak = chunkPeak
                 } else if (read < 0) {
                     Log.e(TAG, "AudioRecord read error: $read")
                     break
                 }
             }
 
-            Log.i(TAG, "Microphone capture completed: $totalRead bytes gathered, overallPeak=$overallPeak (source=$selectedSource)")
-            if (overallPeak == 0) {
-                Log.e(TAG, "Recorded audio is completely silent (0 peak amplitude)! Microphone may be muted or blocked by OS.")
-            }
-            if (totalRead < 16000) {
-                Log.w(TAG, "Captured audio sample is too short ($totalRead bytes < 0.5s)")
+            Log.i(TAG, "Microphone capture completed: $totalRead bytes, overallAcPeak=$overallPeak (source=${verified.source})")
+            if (totalRead < 9600) {
+                Log.w(TAG, "Captured audio sample is too short ($totalRead bytes < 0.3s)")
                 return@withContext null
             }
             return@withContext outputStream.toByteArray()
@@ -158,29 +250,19 @@ object AmbientAudioRecorder {
             return@withContext null
         } finally {
             _audioAmplitude.value = 0f
-            try {
-                if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    audioRecord.stop()
-                }
-                audioRecord?.release()
-            } catch (re: Exception) {
-                Log.w(TAG, "Error releasing AudioRecord: ${re.message}")
-            }
+            releaseQuietly(verified?.record)
         }
     }
 
     /**
      * Incrementally streams ambient audio from the microphone at 16,000 Hz 16-bit Mono.
-     * Evaluates audio at progressive milestones (e.g., 2.0s, 4.0s, 7.0s, 12.0s) via [onCheckpoint]
+     * Evaluates audio at progressive milestones (e.g., 3.2s, 5.5s, 8.5s, 12.0s) via [onCheckpoint]
      * in a non-blocking asynchronous coroutine so the microphone read loop NEVER drops audio frames.
-     * If [onCheckpoint] returns true (meaning early recognition match succeeded),
-     * recording stops immediately, releasing the microphone hardware and conserving battery.
-     * When stopped manually via [stopRecording], the captured audio is immediately finalized and evaluated.
      */
     @SuppressLint("MissingPermission")
     suspend fun streamPcm(
         maxDurationMs: Int = 12000,
-        checkpointIntervalsMs: List<Int> = listOf(3500, 6000, 9000, 12000),
+        checkpointIntervalsMs: List<Int> = listOf(3200, 5500, 8500, 12000),
         onCheckpoint: suspend (cumulativePcm: ByteArray, isFinal: Boolean) -> Boolean
     ): Boolean = withContext(Dispatchers.IO) {
         isCancelledOrStopped.set(false)
@@ -190,57 +272,33 @@ object AmbientAudioRecorder {
             return@withContext false
         }
 
-        val bufferSize = maxOf(minBufferSize, 4096)
-        var audioRecord: AudioRecord? = null
-        var selectedSource = MediaRecorder.AudioSource.MIC
+        val bufferSize = maxOf(minBufferSize * 2, 8192)
+        var verified: VerifiedRecorder? = null
 
         try {
-            val sources = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                intArrayOf(
-                    MediaRecorder.AudioSource.UNPROCESSED,
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    MediaRecorder.AudioSource.MIC
-                )
-            } else {
-                intArrayOf(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    MediaRecorder.AudioSource.MIC
-                )
-            }
-            for (source in sources) {
-                try {
-                    val record = AudioRecord(
-                        source,
-                        SAMPLE_RATE,
-                        CHANNEL_CONFIG,
-                        AUDIO_FORMAT,
-                        bufferSize
-                    )
-                    if (record.state == AudioRecord.STATE_INITIALIZED) {
-                        audioRecord = record
-                        selectedSource = source
-                        break
-                    } else {
-                        record.release()
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "AudioSource $source init failed: ${e.message}")
-                }
-            }
-
-            if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-                Log.e(TAG, "AudioRecord failed to initialize")
+            verified = openVerifiedAudioRecord(bufferSize)
+            if (verified == null) {
+                Log.e(TAG, "AudioRecord failed to initialize across all available sources")
                 return@withContext false
             }
 
-            audioRecord.startRecording()
-            Log.i(TAG, "Started progressive streaming capture (source=$selectedSource, maxDuration=$maxDurationMs ms)...")
-
+            val audioRecord = verified.record
             val outputStream = ByteArrayOutputStream()
             val streamLock = Any()
-            val buffer = ByteArray(bufferSize)
             val maxBytes = (SAMPLE_RATE * 2L * maxDurationMs / 1000).toInt()
             var totalRead = 0
+
+            if (verified.initialPcm.isNotEmpty()) {
+                synchronized(streamLock) {
+                    outputStream.write(verified.initialPcm)
+                }
+                totalRead += verified.initialPcm.size
+                updateWaveformAmplitude(verified.initialPcm, verified.initialPcm.size)
+            }
+
+            Log.i(TAG, "Started progressive streaming capture (source=${verified.source}, maxDuration=$maxDurationMs ms)")
+
+            val buffer = ByteArray(bufferSize)
             var checkpointIdx = 0
             val matchFound = java.util.concurrent.atomic.AtomicBoolean(false)
             val isEvaluating = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -256,22 +314,8 @@ object AmbientAudioRecorder {
                             outputStream.write(buffer, 0, read)
                         }
                         totalRead += read
+                        updateWaveformAmplitude(buffer, read)
 
-                        // Calculate real-time RMS for waveform visualizer
-                        var chunkMax = 0
-                        var sumSquares = 0.0
-                        val samplesInChunk = read / 2
-                        for (i in 0 until read - 1 step 2) {
-                            val sample = ((buffer[i + 1].toInt() shl 8) or (buffer[i].toInt() and 0xFF)).toShort()
-                            val abs = Math.abs(sample.toInt())
-                            if (abs > chunkMax) chunkMax = abs
-                            sumSquares += (sample.toDouble() * sample.toDouble())
-                        }
-                        val rms = if (samplesInChunk > 0) Math.sqrt(sumSquares / samplesInChunk) else 0.0
-                        val normalizedAmp = (rms / 6000.0).toFloat().coerceIn(0f, 1f)
-                        _audioAmplitude.value = normalizedAmp
-
-                        // Check progressive checkpoint milestone (non-blocking evaluation)
                         val elapsedMs = (totalRead * 1000L / (SAMPLE_RATE * 2)).toInt()
                         if (checkpointIdx < checkpointIntervalsMs.size && elapsedMs >= checkpointIntervalsMs[checkpointIdx]) {
                             val isLast = (checkpointIdx == checkpointIntervalsMs.lastIndex) || elapsedMs >= maxDurationMs
@@ -313,10 +357,9 @@ object AmbientAudioRecorder {
                 return@withContext true
             }
 
-            // Always evaluate the full captured buffer when stopped early or when new audio was gathered
             val finalPcm = synchronized(streamLock) { outputStream.toByteArray() }
-            if (finalPcm.size >= 16000 && (!finalCheckpointEvaluated || (finalPcm.size - lastEvaluatedBytes) >= 16000)) {
-                Log.i(TAG, "Evaluating final audio capture (${finalPcm.size} bytes, ${(finalPcm.size * 1000L / (SAMPLE_RATE * 2))} ms)...")
+            if (finalPcm.size >= 9600 && (!finalCheckpointEvaluated || (finalPcm.size - lastEvaluatedBytes) >= 9600)) {
+                Log.i(TAG, "Evaluating final audio capture (${finalPcm.size} bytes, ${(finalPcm.size * 1000L / (SAMPLE_RATE * 2))} ms)")
                 return@withContext onCheckpoint(finalPcm, true)
             }
             return@withContext false
@@ -325,14 +368,7 @@ object AmbientAudioRecorder {
             return@withContext false
         } finally {
             _audioAmplitude.value = 0f
-            try {
-                if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    audioRecord.stop()
-                }
-                audioRecord?.release()
-            } catch (re: Exception) {
-                Log.w(TAG, "Error releasing AudioRecord: ${re.message}")
-            }
+            releaseQuietly(verified?.record)
         }
     }
 }

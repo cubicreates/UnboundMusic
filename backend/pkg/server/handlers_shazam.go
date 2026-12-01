@@ -10,7 +10,6 @@ package server
 import (
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -135,16 +134,65 @@ func (s *Server) handleShazamDSP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// handleShazamRecognize handles audio recognition from raw signature payload or base64.
+// handleShazamRecognize handles audio recognition from raw signature payload or base64 PCM.
 func (s *Server) handleShazamRecognize(w http.ResponseWriter, r *http.Request) {
 	type ShazamReq struct {
 		SignatureURI string `json:"signature_uri"`
 		DurationMs   int64  `json:"duration_ms"`
+		PCMData      string `json:"pcm_data"`
+		PCMBase64    string `json:"pcm_base64"`
+		SampleRate   int    `json:"sample_rate"`
 	}
 
 	var req ShazamReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SignatureURI == "" {
-		writeError(w, http.StatusBadRequest, "valid 'signature_uri' is required")
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+
+	b64PCM := req.PCMData
+	if b64PCM == "" {
+		b64PCM = req.PCMBase64
+	}
+	if b64PCM != "" {
+		rawBytes, err := base64.StdEncoding.DecodeString(b64PCM)
+		if err != nil || len(rawBytes) < 1024 {
+			writeError(w, http.StatusBadRequest, "valid base64 PCM audio is required")
+			return
+		}
+		sr := req.SampleRate
+		if sr <= 0 {
+			sr = 16000
+		}
+		samples, isSilent, stats, err := shazam.DecodeAudioBytesTo16kMono(rawBytes, sr)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed decoding PCM audio: "+err.Error())
+			return
+		}
+		if isSilent {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"matched": false,
+				"reason":  "mic_muted",
+				"message": "Microphone returned silent audio (0 signal). Please check microphone permission or move closer.",
+				"rms":     stats.ACRMS,
+			})
+			return
+		}
+		res, cmap, _, err := s.shazamClient.RecognizePCM(r.Context(), samples, 16000)
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"matched": false,
+				"reason":  "upstream_error",
+				"error":   err.Error(),
+			})
+			return
+		}
+		s.writeShazamMatchResponse(w, res, cmap, stats)
+		return
+	}
+
+	if req.SignatureURI == "" {
+		writeError(w, http.StatusBadRequest, "valid 'signature_uri' or 'pcm_data' is required")
 		return
 	}
 
@@ -193,41 +241,21 @@ func (s *Server) handleShazamFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Read real 16-bit PCM/WAV audio samples from file if supported
+	// 2. Read real PCM/WAV audio samples from file (supports any WAV sample rate & channel count)
 	rawBytes, readErr := os.ReadFile(req.FilePath)
 	if readErr != nil || len(rawBytes) < 3200 {
 		writeJSON(w, http.StatusOK, offlineRes)
 		return
 	}
-	if len(rawBytes) > 44 && string(rawBytes[0:4]) == "RIFF" && string(rawBytes[8:12]) == "WAVE" {
-		rawBytes = rawBytes[44:]
-	}
-	maxBytes := 16000 * 2 * 12 // Cap at 12 seconds of 16kHz 16-bit mono PCM
-	if len(rawBytes) > maxBytes {
-		rawBytes = rawBytes[:maxBytes]
-	}
-	numSamples := len(rawBytes) / 2
-	samples := make([]float32, numSamples)
-	for i := 0; i < numSamples; i++ {
-		raw := int16(binary.LittleEndian.Uint16(rawBytes[i*2 : i*2+2]))
-		samples[i] = float32(raw)
-	}
 
-	cmap, err := shazam.ExtractConstellationMap(samples, 16000)
-	if err != nil {
+	samples, isSilent, _, err := shazam.DecodeAudioBytesTo16kMono(rawBytes, 16000)
+	if err != nil || isSilent {
 		writeJSON(w, http.StatusOK, offlineRes)
 		return
 	}
 
-	sig, err := shazam.EncodeConstellationToSignature(cmap)
-	if err != nil {
-		writeJSON(w, http.StatusOK, offlineRes)
-		return
-	}
-
-	res, err := s.shazamClient.RecognizeSignature(r.Context(), sig)
-	if err != nil {
-		// Fallback to offline result indicator
+	res, _, _, err := s.shazamClient.RecognizePCM(r.Context(), samples, 16000)
+	if err != nil || res == nil {
 		writeJSON(w, http.StatusOK, offlineRes)
 		return
 	}
@@ -245,26 +273,40 @@ func (s *Server) handleShazamIdentify(w http.ResponseWriter, r *http.Request) {
 
 	contentType := r.Header.Get("Content-Type")
 	var samples []float32
+	var stats shazam.AudioStats
 	sampleRate := 16000
 
-	if strings.Contains(contentType, "application/octet-stream") || strings.Contains(contentType, "audio/pcm") || strings.Contains(contentType, "raw") {
-		// Read raw 16-bit little-endian PCM bytes from request body
-		pcmBytes, err := io.ReadAll(r.Body)
-		if err != nil || len(pcmBytes) < 3200 { // at least 100ms
+	if strings.Contains(contentType, "application/octet-stream") || strings.Contains(contentType, "audio/") || strings.Contains(contentType, "raw") {
+		// Read raw 16-bit little-endian PCM or WAV bytes from request body
+		rawBytes, err := io.ReadAll(r.Body)
+		if err != nil || len(rawBytes) < 3200 { // at least 100ms
 			writeError(w, http.StatusBadRequest, "valid PCM audio stream required (minimum 100ms)")
 			return
 		}
 
-		numSamples := len(pcmBytes) / 2
-		samples = make([]float32, numSamples)
-		for i := 0; i < numSamples; i++ {
-			raw := int16(binary.LittleEndian.Uint16(pcmBytes[i*2 : i*2+2]))
-			samples[i] = float32(raw)
+		decoded, isSilent, decStats, err := shazam.DecodeAudioBytesTo16kMono(rawBytes, 16000)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed decoding audio stream: "+err.Error())
+			return
 		}
+		if isSilent {
+			log.Printf("[SHAZAM] Digital silence received (%d bytes, dcMean=%.2f, acPeak=%.2f)", len(rawBytes), decStats.DCMean, decStats.ACPeak)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"matched": false,
+				"reason":  "mic_muted",
+				"message": "Microphone returned silent audio (0 signal). Please check microphone permission or move closer.",
+				"rms":     decStats.ACRMS,
+			})
+			return
+		}
+		samples = decoded
+		stats = decStats
+		sampleRate = 16000
 	} else {
-		// Try JSON decode (supports samples array, pcm_base64, or signature_uri)
+		// Try JSON decode (supports samples array, pcm_base64, pcm_data, or signature_uri)
 		type IdentifyReq struct {
 			PCMBase64    string    `json:"pcm_base64"`
+			PCMData      string    `json:"pcm_data"`
 			Samples      []float32 `json:"samples"`
 			SampleRate   int       `json:"sample_rate"`
 			SignatureURI string    `json:"signature_uri"`
@@ -298,6 +340,7 @@ func (s *Server) handleShazamIdentify(w http.ResponseWriter, r *http.Request) {
 				}
 				writeJSON(w, http.StatusOK, map[string]any{
 					"matched": false,
+					"reason":  "upstream_error",
 					"error":   err.Error(),
 				})
 				return
@@ -306,35 +349,51 @@ func (s *Server) handleShazamIdentify(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		b64PCM := req.PCMBase64
+		if b64PCM == "" {
+			b64PCM = req.PCMData
+		}
+
 		if len(req.Samples) > 0 {
-			samples = req.Samples
-			maxAbs := float32(0)
-			for _, s := range samples {
-				abs := s
-				if abs < 0 {
-					abs = -abs
-				}
-				if abs > maxAbs {
-					maxAbs = abs
-				}
+			if sampleRate != 16000 {
+				req.Samples = shazam.ResampleTo16kHz(req.Samples, sampleRate)
+				sampleRate = 16000
 			}
-			if maxAbs <= 1.0 && maxAbs > 0 {
-				for i := range samples {
-					samples[i] *= 32767.0
-				}
+			conditioned, decStats := shazam.ConditionSamplesS16LE(req.Samples)
+			if decStats.IsDigitalSilence {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"matched": false,
+					"reason":  "mic_muted",
+					"message": "Microphone returned silent audio (0 signal). Please check microphone permission or move closer.",
+					"rms":     decStats.ACRMS,
+				})
+				return
 			}
-		} else if req.PCMBase64 != "" {
-			rawBytes, err := base64.StdEncoding.DecodeString(req.PCMBase64)
+			samples = conditioned
+			stats = decStats
+		} else if b64PCM != "" {
+			rawBytes, err := base64.StdEncoding.DecodeString(b64PCM)
 			if err != nil || len(rawBytes) < 3200 {
 				writeError(w, http.StatusBadRequest, "invalid pcm_base64 payload")
 				return
 			}
-			numSamples := len(rawBytes) / 2
-			samples = make([]float32, numSamples)
-			for i := 0; i < numSamples; i++ {
-				raw := int16(binary.LittleEndian.Uint16(rawBytes[i*2 : i*2+2]))
-				samples[i] = float32(raw)
+			decoded, isSilent, decStats, err := shazam.DecodeAudioBytesTo16kMono(rawBytes, sampleRate)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "failed decoding pcm_base64 payload: "+err.Error())
+				return
 			}
+			if isSilent {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"matched": false,
+					"reason":  "mic_muted",
+					"message": "Microphone returned silent audio (0 signal). Please check microphone permission or move closer.",
+					"rms":     decStats.ACRMS,
+				})
+				return
+			}
+			samples = decoded
+			stats = decStats
+			sampleRate = 16000
 		}
 	}
 
@@ -347,80 +406,87 @@ func (s *Server) handleShazamIdentify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 1. Extract spectrogram peak constellation map
-	cmap, err := shazam.ExtractConstellationMap(samples, sampleRate)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"matched": false,
-			"reason":  "audio_processing_error",
-			"message": "Audio sample could not be analyzed.",
-		})
-		return
+	// 1. Generate ShazamIO SigX signatures and query Shazam discovery
+	res, cmap, recStats, err := s.shazamClient.RecognizePCM(r.Context(), samples, sampleRate)
+	if recStats.SampleCount > 0 {
+		stats = recStats
 	}
-
-	log.Printf("[SHAZAM] Extracted %d peaks from %d samples (sampleRate=%d, duration=%dms)", len(cmap.Peaks), len(samples), sampleRate, cmap.DurationMs)
-	if len(cmap.Peaks) == 0 {
-		log.Printf("[SHAZAM] Warning: zero landmarks extracted from audio stream (audio may be silence/zeros)")
-		writeJSON(w, http.StatusOK, map[string]any{
-			"matched": false,
-			"reason":  "low_signal",
-			"message": "No audible musical landmarks detected. Please move closer to the audio source.",
-		})
-		return
+	peakCount := 0
+	if cmap != nil {
+		peakCount = len(cmap.Peaks)
 	}
+	log.Printf("[SHAZAM] Processed %d samples (acRMS=%.1f, gain=%.1fx, peaks=%d, duration=%dms)", len(samples), stats.ACRMS, stats.AppliedGain, peakCount, stats.DurationMs)
 
-	// 2. Encode to Shazam binary signature
-	sig, err := shazam.EncodeConstellationToSignature(cmap)
-	if err != nil {
-		log.Printf("[SHAZAM] Error encoding signature: %v", err)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"matched": false,
-			"reason":  "insufficient_landmarks",
-			"message": "No distinct musical patterns found. Try playing louder or closer to the microphone.",
-		})
-		return
-	}
-
-	// 3. Query Shazam discovery gateway
-	res, err := s.shazamClient.RecognizeSignature(r.Context(), sig)
 	if err != nil {
 		log.Printf("[SHAZAM] Cloud discovery failed: %v, checking offline vault", err)
-		// Fallback: Check local SQLite offline vault
 		offlineRes, offErr := shazam.MatchOffline(r.Context(), s.repo, "")
 		if offErr == nil && offlineRes != nil && offlineRes.Matched {
 			writeJSON(w, http.StatusOK, offlineRes)
 			return
 		}
-		// Return friendly unrecognised result instead of 500 error
 		writeJSON(w, http.StatusOK, map[string]any{
-			"matched": false,
-			"message": "No acoustic match found on Shazam.",
-			"error":   err.Error(),
+			"matched":    false,
+			"reason":     "upstream_error",
+			"peak_count": peakCount,
+			"rms":        stats.ACRMS,
+			"message":    "Could not reach Shazam recognition service. Check your internet connection.",
+			"error":      err.Error(),
 		})
 		return
 	}
 
-	var variants []map[string]any
-	confidence := 0.0
-	resolvedID := res.TrackID
-	if res.Matched {
-		confidence = 0.96
-		variants = s.resolveAcousticVariants(r.Context(), res.Title, res.Artist, res.Album, res.CoverArtURL, res.TrackID)
-		if len(variants) > 0 {
-			if topID, ok := variants[0]["id"].(string); ok && ytmusic.IsValidYouTubeVideoID(topID) {
-				resolvedID = topID
+	s.writeShazamMatchResponse(w, res, cmap, stats)
+}
+
+func (s *Server) writeShazamMatchResponse(w http.ResponseWriter, res *shazam.MatchResult, cmap *shazam.ConstellationMap, stats shazam.AudioStats) {
+	if res == nil || !res.Matched {
+		peakCount := 0
+		if cmap != nil {
+			peakCount = len(cmap.Peaks)
+		}
+		retryMs := int64(0)
+		latencyMs := int64(0)
+		source := "SHAZAM_CLOUD"
+		if res != nil {
+			retryMs = res.RetryMs
+			latencyMs = res.LatencyMs
+			if res.Source != "" {
+				source = res.Source
 			}
 		}
-		log.Printf("[SHAZAM] Recognition success: matched=true, title=%s, artist=%s, resolvedID=%s", res.Title, res.Artist, resolvedID)
-	} else {
-		log.Printf("[SHAZAM] No match found on Shazam discovery gateway")
+		log.Printf("[SHAZAM] No match found on Shazam discovery gateway (peaks=%d, acRMS=%.1f)", peakCount, stats.ACRMS)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"matched":     false,
+			"reason":      "no_match",
+			"retry_ms":    retryMs,
+			"peak_count":  peakCount,
+			"rms":         stats.ACRMS,
+			"duration_ms": stats.DurationMs,
+			"latency_ms":  latencyMs,
+			"source":      source,
+			"message":     "Audio captured clearly, no Shazam song match yet. Keep holding near the music, or tap the Mic icon to search spoken/sung lyrics.",
+		})
+		return
 	}
 
+	variants := s.resolveAcousticVariants(context.Background(), res.Title, res.Artist, res.Album, res.CoverArtURL, res.TrackID)
+	resolvedID := res.TrackID
+	if len(variants) > 0 {
+		if topID, ok := variants[0]["id"].(string); ok && ytmusic.IsValidYouTubeVideoID(topID) {
+			resolvedID = topID
+		}
+	}
+	durationMs := stats.DurationMs
+	if cmap != nil && cmap.DurationMs > 0 {
+		durationMs = cmap.DurationMs
+	}
+	log.Printf("[SHAZAM] Recognition success: matched=true, title=%s, artist=%s, resolvedID=%s", res.Title, res.Artist, resolvedID)
+
 	resp := map[string]any{
-		"matched":         res.Matched,
-		"early_exit":      res.Matched && cmap.DurationMs < 6000,
-		"duration_ms":     cmap.DurationMs,
-		"confidence":      confidence,
+		"matched":         true,
+		"early_exit":      durationMs < 6000,
+		"duration_ms":     durationMs,
+		"confidence":      0.96,
 		"track_id":        resolvedID,
 		"id":              resolvedID,
 		"shazam_key":      res.TrackID,
@@ -436,6 +502,7 @@ func (s *Server) handleShazamIdentify(w http.ResponseWriter, r *http.Request) {
 		"shazam_url":      res.ShazamURL,
 		"apple_music_url": res.AppleMusicURL,
 		"spotify_url":     res.SpotifyURL,
+		"youtube_url":     res.YouTubeURL,
 		"latency_ms":      res.LatencyMs,
 		"source":          res.Source,
 		"variants":        variants,

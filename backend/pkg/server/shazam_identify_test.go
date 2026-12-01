@@ -11,6 +11,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"math"
@@ -142,6 +143,94 @@ func TestShazamIdentifySilentPCM(t *testing.T) {
 
 	if matched, ok := result["matched"].(bool); !ok || matched {
 		t.Errorf("expected matched=false for silent audio, got %v", result)
+	}
+	if reason, _ := result["reason"].(string); reason != "mic_muted" {
+		t.Errorf("expected reason='mic_muted' for digital silence, got %q", reason)
+	}
+}
+
+func TestShazamIdentifySpokenAudioNotLowSignal(t *testing.T) {
+	tempDir := t.TempDir()
+	srv, err := NewServer(Config{
+		Port:           45794,
+		DatabasePath:   filepath.Join(tempDir, "test_shazam_spoken.db"),
+		LibraryRoot:    tempDir,
+		AppStorageRoot: tempDir,
+	})
+	if err != nil {
+		t.Fatalf("failed creating server: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	// Synthesize 2.5 seconds of low-amplitude spoken formant-like audio (350Hz + 700Hz + 1400Hz @ ±30 int16)
+	sampleRate := 16000
+	numSamples := int(float64(sampleRate) * 2.5)
+	pcmBuf := new(bytes.Buffer)
+	for i := 0; i < numSamples; i++ {
+		tSec := float64(i) / float64(sampleRate)
+		val := 15.0*math.Sin(2*math.Pi*350*tSec) + 10.0*math.Sin(2*math.Pi*700*tSec) + 5.0*math.Sin(2*math.Pi*1400*tSec)
+		_ = binary.Write(pcmBuf, binary.LittleEndian, int16(val))
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/shazam/identify", pcmBuf)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	w := httptest.NewRecorder()
+	srv.handleShazamIdentify(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("failed decoding response JSON: %v", err)
+	}
+	if reason, _ := result["reason"].(string); reason == "low_signal" || reason == "mic_muted" {
+		t.Errorf("spoken/quiet audio must never be rejected as %q: %v", reason, result)
+	}
+}
+
+func TestShazamRecognizePCMDataPayload(t *testing.T) {
+	tempDir := t.TempDir()
+	srv, err := NewServer(Config{
+		Port:           45795,
+		DatabasePath:   filepath.Join(tempDir, "test_shazam_pcmdata.db"),
+		LibraryRoot:    tempDir,
+		AppStorageRoot: tempDir,
+	})
+	if err != nil {
+		t.Fatalf("failed creating server: %v", err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	sampleRate := 16000
+	numSamples := sampleRate * 2
+	pcmBuf := new(bytes.Buffer)
+	for i := 0; i < numSamples; i++ {
+		tSec := float64(i) / float64(sampleRate)
+		val := 0.3 * math.Sin(2*math.Pi*440*tSec)
+		_ = binary.Write(pcmBuf, binary.LittleEndian, int16(val*32767.0))
+	}
+
+	payload := map[string]any{
+		"pcm_data": base64.StdEncoding.EncodeToString(pcmBuf.Bytes()),
+	}
+	jsonBytes, _ := json.Marshal(payload)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/shazam/recognize", bytes.NewReader(jsonBytes))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	srv.handleShazamRecognize(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var result map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("failed decoding response JSON: %v", err)
+	}
+	if _, ok := result["matched"]; !ok {
+		t.Errorf("expected 'matched' key in response, got %v", result)
 	}
 }
 

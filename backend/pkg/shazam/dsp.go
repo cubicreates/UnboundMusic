@@ -1,7 +1,7 @@
 /*
  * Package: shazam
  * File: dsp.go
- * Purpose: Native Go audio DSP pipeline implementing Shazam's reverse-engineered FFT, peak spreading, and spectral recognition.
+ * Purpose: Native Go audio DSP pipeline implementing ShazamIO's reverse-engineered FFT, peak spreading, and spectral recognition.
  * Subsystem: Shazam Audio Recognition
  * Concurrency: Thread-safe signal processing with zero shared mutable state between requests.
  */
@@ -39,7 +39,8 @@ func init() {
 	}
 }
 
-// SignatureGenerator encapsulates the streaming acoustic fingerprinting pipeline.
+// SignatureGenerator encapsulates the streaming acoustic fingerprinting pipeline
+// ported from ShazamIO (shazamio/algorithm.py & shazamio/converter.py).
 type SignatureGenerator struct {
 	SampleRate     int
 	RingSamples    [2048]float64
@@ -54,45 +55,55 @@ type SignatureGenerator struct {
 	SpreadPos        int
 	SpreadNumWritten int
 
-	Threshold float64
-	Peaks     []FrequencyPeak
+	MaxTimeSeconds float64
+	MaxPeaks       int
+	Threshold      float64
+	NumberSamples  int
+	Peaks          []FrequencyPeak
 }
 
-// NewSignatureGenerator creates a new generator instance.
+// NewSignatureGenerator creates a new generator instance aligned with ShazamIO defaults.
 func NewSignatureGenerator(sampleRate int, threshold float64) *SignatureGenerator {
 	if sampleRate <= 0 {
 		sampleRate = 16000
 	}
 	if threshold <= 0 {
-		threshold = 1.0 / 64.0 // Standard Shazam threshold
+		threshold = 1.0 / 64.0 // Standard ShazamIO threshold
 	}
 	return &SignatureGenerator{
-		SampleRate: sampleRate,
-		Threshold:  threshold,
-		Peaks:      make([]FrequencyPeak, 0, 128),
+		SampleRate:     sampleRate,
+		MaxTimeSeconds: 12.0,
+		MaxPeaks:       255,
+		Threshold:      threshold,
+		Peaks:          make([]FrequencyPeak, 0, 256),
 	}
 }
 
-// FeedSamples processes audio samples in 128-sample hops.
+// FeedSamples processes audio samples in 128-sample hops (matching ShazamIO process_input).
 func (sg *SignatureGenerator) FeedSamples(samples []float32) {
-	for i := 0; i < len(samples); i += 128 {
-		end := i + 128
-		if end > len(samples) {
-			// Zero-pad trailing partial batch so no audio samples are discarded
-			var batch [128]float32
-			copy(batch[:], samples[i:])
-			sg.processBatch128(batch[:])
+	maxSamples := int(sg.MaxTimeSeconds * float64(sg.SampleRate))
+	for i := 0; i+128 <= len(samples); i += 128 {
+		if maxSamples > 0 && sg.NumberSamples >= maxSamples && len(sg.Peaks) >= sg.MaxPeaks {
 			break
 		}
-		sg.processBatch128(samples[i:end])
+		sg.NumberSamples += 128
+		sg.processBatch128(samples[i : i+128])
+	}
+	// Handle any trailing partial batch (< 128 samples)
+	rem := len(samples) % 128
+	if rem > 0 {
+		var batch [128]float32
+		copy(batch[:], samples[len(samples)-rem:])
+		sg.NumberSamples += rem
+		sg.processBatch128(batch[:])
 	}
 }
 
-// Flush feeds trailing zero batches to advance the 46-49 frame recognition lookahead pipeline.
+// Flush advances the 46-frame lookahead pipeline for short clips (< 1.8s)
+// without inflating NumberSamples.
 func (sg *SignatureGenerator) Flush() {
 	var zeros [128]float32
-	// 50 frames (50 * 128 = 6400 samples) flushes the 46-frame lookahead completely
-	for i := 0; i < 50; i++ {
+	for i := 0; i < 46; i++ {
 		sg.processBatch128(zeros[:])
 	}
 }
@@ -146,7 +157,8 @@ func (sg *SignatureGenerator) processBatch128(batch []float32) {
 	}
 }
 
-// doPeakSpreading performs frequency spreading and time-domain smoothing.
+// doPeakSpreading performs frequency spreading and time-domain smoothing
+// matching ShazamIO's do_peak_spreading.
 func (sg *SignatureGenerator) doPeakSpreading() {
 	lastFFTPos := (sg.FFTPos - 1 + 256) % 256
 	originLastFFT := sg.FFTOutputs[lastFFTPos]
@@ -154,8 +166,9 @@ func (sg *SignatureGenerator) doPeakSpreading() {
 	var spreadLastFFT [1025]float64
 	copy(spreadLastFFT[:], originLastFFT[:])
 
-	// Frequency-domain spreading (across 3 consecutive bins)
-	for pos := 0; pos < 1023; pos++ {
+	// Frequency-domain spreading: max over [pos, pos+1, pos+2] for pos < 1022,
+	// preserving originLastFFT[1022..1024] (matching ShazamIO temporary_array_1.max[:-3] + [-3:])
+	for pos := 0; pos < 1022; pos++ {
 		m := spreadLastFFT[pos]
 		if spreadLastFFT[pos+1] > m {
 			m = spreadLastFFT[pos+1]
@@ -185,7 +198,7 @@ func (sg *SignatureGenerator) doPeakSpreading() {
 	sg.SpreadNumWritten++
 }
 
-// Neighbor evaluation offsets
+// Neighbor evaluation offsets matching ShazamIO
 var freqOffsets = []int{-10, -7, -4, -3, 1, 2, 5, 8}
 var timeOffsets = []int{-53, -45, 165, 172, 179, 186, 193, 200, 214, 221, 228, 235, 242, 249}
 
@@ -240,19 +253,23 @@ func (sg *SignatureGenerator) doPeakRecognition() {
 		// 4. Parabolic sub-bin interpolation
 		fftNumber := sg.SpreadNumWritten - 46
 
-		vCur := math.Max(1.0/64.0, val)
-		vPrev := math.Max(1.0/64.0, fftMinus46[bin-1])
-		vNext := math.Max(1.0/64.0, fftMinus46[bin+1])
+		floorFloor := sg.Threshold
+		if floorFloor <= 0 {
+			floorFloor = 1.0 / 64.0
+		}
+		vCur := math.Max(floorFloor, val)
+		vPrev := math.Max(floorFloor, fftMinus46[bin-1])
+		vNext := math.Max(floorFloor, fftMinus46[bin+1])
 
 		peakMag := math.Log(vCur)*1477.3 + 6144.0
 		peakMagBefore := math.Log(vPrev)*1477.3 + 6144.0
 		peakMagAfter := math.Log(vNext)*1477.3 + 6144.0
 
 		peakVar1 := peakMag*2.0 - peakMagBefore - peakMagAfter
-		peakVar2 := 0.0
-		if peakVar1 > 0 {
-			peakVar2 = (peakMagAfter - peakMagBefore) * 32.0 / peakVar1
+		if peakVar1 <= 0 {
+			continue
 		}
+		peakVar2 := (peakMagAfter - peakMagBefore) * 32.0 / peakVar1
 
 		correctedBin := float64(bin)*64.0 + peakVar2
 		freqHz := correctedBin * (float64(sg.SampleRate) / 2.0 / 1024.0 / 64.0)
@@ -285,6 +302,100 @@ func (sg *SignatureGenerator) doPeakRecognition() {
 	}
 }
 
+func runGeneratorOnWindow(samples []float32, sampleRate int, threshold float64) *ConstellationMap {
+	durationMs := int64((float64(len(samples)) / float64(sampleRate)) * 1000)
+	gen := NewSignatureGenerator(sampleRate, threshold)
+	gen.FeedSamples(samples)
+	// Only flush lookahead if clip is shorter than ~2s so longer clips avoid end-zero artifacts
+	if len(samples) < sampleRate*2 {
+		gen.Flush()
+	}
+
+	validPeaks := make([]FrequencyPeak, 0, len(gen.Peaks))
+	for _, p := range gen.Peaks {
+		if p.TimeMs <= durationMs {
+			validPeaks = append(validPeaks, p)
+		}
+	}
+
+	return &ConstellationMap{
+		SampleRate: sampleRate,
+		DurationMs: durationMs,
+		Peaks:      validPeaks,
+	}
+}
+
+// GenerateSignaturesFromPCM resamples/conditions input PCM to 16kHz s16le, detects true digital
+// silence, and generates up to 2 Shazam SigX signatures (full/primary + focused trailing window for
+// long ambient recordings where music starts after speech/handling noise).
+func GenerateSignaturesFromPCM(samples []float32, sampleRate int) ([]*SignaturePayload, *ConstellationMap, AudioStats, error) {
+	if len(samples) < 1024 {
+		return nil, nil, AudioStats{SampleRate: 16000, IsDigitalSilence: true}, fmt.Errorf("sample buffer too short for spectral analysis (minimum 1024 samples required)")
+	}
+	if sampleRate <= 0 {
+		sampleRate = 16000
+	}
+
+	if sampleRate != 16000 {
+		samples = ResampleTo16kHz(samples, sampleRate)
+		sampleRate = 16000
+	}
+
+	conditioned, stats := ConditionSamplesS16LE(samples)
+	if stats.IsDigitalSilence {
+		return nil, &ConstellationMap{
+			SampleRate: 16000,
+			DurationMs: stats.DurationMs,
+			Peaks:      nil,
+		}, stats, nil
+	}
+
+	// ShazamIO Converter.create_signature_generator: if > 36s, center on middle 12s
+	primarySlice := conditioned
+	if len(conditioned) > 16000*36 {
+		startSec := (len(conditioned) / 16000 / 2) - 6
+		if startSec < 0 {
+			startSec = 0
+		}
+		startIdx := startSec * 16000
+		endIdx := startIdx + 16000*12
+		if endIdx > len(conditioned) {
+			endIdx = len(conditioned)
+		}
+		primarySlice = conditioned[startIdx:endIdx]
+	}
+
+	cmap := runGeneratorOnWindow(primarySlice, 16000, 1.0/64.0)
+	if len(cmap.Peaks) < 6 {
+		fb := runGeneratorOnWindow(primarySlice, 16000, 1.0/256.0)
+		if len(fb.Peaks) > len(cmap.Peaks) {
+			cmap = fb
+		}
+	}
+
+	var payloads []*SignaturePayload
+	if len(cmap.Peaks) > 0 {
+		if sig, err := EncodeConstellationToSignature(cmap); err == nil {
+			payloads = append(payloads, sig)
+		}
+	}
+
+	// If recording >= 5.5s, also generate a focused signature on the trailing 4.5s window
+	// so if early seconds contained speech/noise before music played, Shazam still matches.
+	if len(conditioned) >= int(16000*5.5) {
+		tailLen := int(16000 * 4.5)
+		tailSlice := conditioned[len(conditioned)-tailLen:]
+		tailCmap := runGeneratorOnWindow(tailSlice, 16000, 1.0/64.0)
+		if len(tailCmap.Peaks) >= 6 {
+			if tailSig, err := EncodeConstellationToSignature(tailCmap); err == nil {
+				payloads = append(payloads, tailSig)
+			}
+		}
+	}
+
+	return payloads, cmap, stats, nil
+}
+
 // ExtractConstellationMap runs the native Shazam engine over input PCM samples.
 func ExtractConstellationMap(samples []float32, sampleRate int) (*ConstellationMap, error) {
 	if len(samples) < 1024 {
@@ -293,109 +404,28 @@ func ExtractConstellationMap(samples []float32, sampleRate int) (*ConstellationM
 	if sampleRate <= 0 {
 		sampleRate = 16000
 	}
-
-	// Auto-scale normalized float samples in [-1.0, 1.0] to full 16-bit PCM integer range [-32768, 32767]
-	maxVal := float32(0)
-	var sumSquares float64
-	for _, s := range samples {
-		abs := s
-		if abs < 0 {
-			abs = -abs
-		}
-		if abs > maxVal {
-			maxVal = abs
-		}
-		sumSquares += float64(s) * float64(s)
-	}
-	if maxVal <= 1.0 && maxVal > 0 {
-		scaled := make([]float32, len(samples))
-		sumSquares = 0.0
-		for i, s := range samples {
-			v := s * 32767.0
-			scaled[i] = v
-			sumSquares += float64(v) * float64(v)
-		}
-		samples = scaled
-		maxVal *= 32767.0
+	if sampleRate != 16000 {
+		samples = ResampleTo16kHz(samples, sampleRate)
+		sampleRate = 16000
 	}
 
-	// AGC (Automatic Gain Control) for ambient microphone recordings:
-	// Ambient phone mic audio typically has low RMS (~100-800) and occasional finger/case touch transients.
-	// We calculate true RMS energy. If RMS is below Shazam's target operating energy (~3,000),
-	// we compute a clean gain boost and apply a smooth limiter to prevent clipping.
-	sampleCount := float64(len(samples))
-	rms := float32(math.Sqrt(sumSquares / sampleCount))
-
-	if rms > 5.0 && (rms < 2800.0 || maxVal < 16000.0) {
-		gain := float32(1.0)
-		if rms > 0 {
-			gain = float32(3500.0) / rms
-		}
-		if maxVal > 0 {
-			peakGain := float32(24000.0) / maxVal
-			if peakGain < gain {
-				gain = (gain + peakGain) / 2.0
-			}
-		}
-		if gain > 25.0 {
-			gain = 25.0 // cap gain at ~28dB to avoid lifting electronic noise floor
-		}
-		if gain < 1.0 {
-			gain = 1.0
-		}
-
-		if gain > 1.0 {
-			scaled := make([]float32, len(samples))
-			for i, s := range samples {
-				v := s * gain
-				if v > 32767.0 {
-					v = 32767.0
-				} else if v < -32768.0 {
-					v = -32768.0
-				}
-				scaled[i] = v
-			}
-			samples = scaled
-		}
+	conditioned, stats := ConditionSamplesS16LE(samples)
+	if stats.IsDigitalSilence {
+		return &ConstellationMap{
+			SampleRate: 16000,
+			DurationMs: stats.DurationMs,
+			Peaks:      nil,
+		}, nil
 	}
 
-	durationMs := int64((float64(len(samples)) / float64(sampleRate)) * 1000)
-
-	// Primary pass: standard Shazam threshold (1/64)
-	gen := NewSignatureGenerator(sampleRate, 1.0/64.0)
-	gen.FeedSamples(samples)
-	gen.Flush()
-
-	// Filter out any peaks that fall beyond the true audio duration
-	validPeaks := make([]FrequencyPeak, 0, len(gen.Peaks))
-	for _, p := range gen.Peaks {
-		if p.TimeMs <= durationMs {
-			validPeaks = append(validPeaks, p)
+	cmap := runGeneratorOnWindow(conditioned, 16000, 1.0/64.0)
+	if len(cmap.Peaks) < 8 {
+		fb := runGeneratorOnWindow(conditioned, 16000, 1.0/256.0)
+		if len(fb.Peaks) > len(cmap.Peaks) {
+			cmap = fb
 		}
 	}
-	gen.Peaks = validPeaks
-
-	// Fallback pass: if quiet room audio produced very few peaks (< 8), re-run with 1/256 threshold
-	if len(gen.Peaks) < 8 {
-		genFallback := NewSignatureGenerator(sampleRate, 1.0/256.0)
-		genFallback.FeedSamples(samples)
-		genFallback.Flush()
-		var fbPeaks []FrequencyPeak
-		for _, p := range genFallback.Peaks {
-			if p.TimeMs <= durationMs {
-				fbPeaks = append(fbPeaks, p)
-			}
-		}
-		if len(fbPeaks) > len(gen.Peaks) {
-			gen.Peaks = fbPeaks
-		}
-	}
-
-	return &ConstellationMap{
-		SampleRate: sampleRate,
-		DurationMs: durationMs,
-		Peaks:      gen.Peaks,
-	}, nil
+	return cmap, nil
 }
 
 // computeRadix2FFT2048 calculates in-place Cooley-Tukey radix-2 FFT for N=2048.

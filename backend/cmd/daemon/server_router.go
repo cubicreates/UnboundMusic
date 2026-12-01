@@ -25,6 +25,7 @@ import (
 	"github.com/cubicreates/unbound-engine/pkg/moods"
 	"github.com/cubicreates/unbound-engine/pkg/podcasts"
 	"github.com/cubicreates/unbound-engine/pkg/recommender"
+	"github.com/cubicreates/unbound-engine/pkg/shazam"
 	"github.com/cubicreates/unbound-engine/pkg/sponsorblock"
 	"github.com/cubicreates/unbound-engine/pkg/ytmusic"
 )
@@ -43,6 +44,7 @@ type Daemon struct {
 	lyricsRec     *lyrics.LyricsRecognizer
 	podcastEng    *podcasts.Engine
 	sponsorClient *sponsorblock.Client
+	shazamClient  *shazam.Client
 	isScanning    int32
 }
 
@@ -91,6 +93,7 @@ func NewDaemon(
 	}
 
 	sponsorClient := sponsorblock.NewClient()
+	shazamClient := shazam.NewClient()
 
 	return &Daemon{
 		repo:          repo,
@@ -105,6 +108,7 @@ func NewDaemon(
 		lyricsRec:     lyricsRec,
 		podcastEng:    podcastEng,
 		sponsorClient: sponsorClient,
+		shazamClient:  shazamClient,
 	}
 }
 
@@ -185,6 +189,11 @@ func (d *Daemon) Routes() http.Handler {
 	mux.HandleFunc("/api/v1/lyrics", d.HandleGetLyrics)
 	mux.HandleFunc("/api/v1/recognize/lyrics", d.HandleLyricsRecognize)
 	mux.HandleFunc("/api/v1/lyrics/recognize", d.HandleLyricsRecognize)
+
+	// Shazam Acoustic Recognition
+	mux.HandleFunc("/api/v1/shazam/identify", d.HandleShazamIdentify)
+	mux.HandleFunc("/api/v1/shazam/stream", d.HandleShazamIdentify)
+	mux.HandleFunc("/api/v1/shazam/recognize", d.HandleShazamRecognize)
 
 	// Phase 7: Playback Resilience & SponsorBlock Skit Skipping
 	mux.HandleFunc("/api/v1/track/skip_segments", d.HandleGetSkipSegments)

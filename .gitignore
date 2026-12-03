@@ -46,5 +46,5 @@ fpcalc.exe
 apk_test/
 *.jks
 *.keystore
-
+/textdocs
 .agents
